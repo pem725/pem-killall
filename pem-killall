@@ -1,0 +1,366 @@
+#!/usr/bin/env bash
+# pem-killall - Interactive process killer with preview, selection, and zombie detection
+# Usage: pem-killall <pattern> [-f|--force] [-h|--help]
+# Compatible with both bash and zsh
+
+set -euo pipefail
+
+# Colors
+readonly RED='\033[0;31m'
+readonly GREEN='\033[0;32m'
+readonly YELLOW='\033[1;33m'
+readonly BLUE='\033[0;34m'
+readonly CYAN='\033[0;36m'
+readonly BOLD='\033[1m'
+readonly DIM='\033[2m'
+readonly NC='\033[0m' # No Color
+
+# Script's own PID (to exclude from results)
+readonly SELF_PID=$$
+
+usage() {
+    cat <<EOF
+${BOLD}pem-killall${NC} - Interactive process killer with preview and selection
+
+${BOLD}USAGE:${NC}
+    pem-killall <pattern> [OPTIONS]
+
+${BOLD}ARGUMENTS:${NC}
+    pattern     Partial match against process name or command line
+
+${BOLD}OPTIONS:${NC}
+    -f, --force     Skip preview, kill ALL matching processes immediately
+    -h, --help      Show this help message
+
+${BOLD}INTERACTIVE SELECTION:${NC}
+    After preview, enter selection:
+      • Single:    ${CYAN}3${NC}
+      • Multiple:  ${CYAN}1,3,5${NC}
+      • Range:     ${CYAN}2-5${NC}
+      • Combined:  ${CYAN}1,3-5,8${NC}
+      • All:       ${CYAN}a${NC} or ${CYAN}all${NC}
+      • Quit:      ${CYAN}q${NC} or ${CYAN}quit${NC}
+
+${BOLD}EXAMPLES:${NC}
+    pem-killall claude          # Preview & select processes matching 'claude'
+    pem-killall "node.*server"  # Regex-style matching
+    pem-killall claude -f       # Force kill all matches (no preview)
+
+${BOLD}NOTES:${NC}
+    • Zombies (Z state) cannot be killed; their parent PID is shown
+    • Child processes are displayed indented under parents
+    • Uses SIGKILL (-9) for immediate termination
+EOF
+}
+
+# Print colored output
+print_info()    { echo -e "${BLUE}ℹ${NC}  $1"; }
+print_success() { echo -e "${GREEN}✓${NC}  $1"; }
+print_warning() { echo -e "${YELLOW}⚠${NC}  $1"; }
+print_error()   { echo -e "${RED}✗${NC}  $1"; }
+
+# Get process info: PID, PPID, STATE, COMMAND
+get_processes() {
+    local pattern="$1"
+    # ps output: PID, PPID, STATE, COMMAND (full command line)
+    ps -eo pid=,ppid=,state=,args= 2>/dev/null | \
+        grep -iE "$pattern" | \
+        grep -v "grep.*$pattern" | \
+        grep -v "pem-killall" | \
+        awk -v self="$SELF_PID" '$1 != self {print $1, $2, $3, substr($0, index($0,$4))}'
+}
+
+# Check if PID is a zombie
+is_zombie() {
+    local pid="$1"
+    local state
+    state=$(ps -o state= -p "$pid" 2>/dev/null | tr -d ' ')
+    [[ "$state" == "Z" ]]
+}
+
+# Get children of a PID
+get_children() {
+    local parent_pid="$1"
+    ps -eo pid=,ppid= 2>/dev/null | awk -v ppid="$parent_pid" '$2 == ppid {print $1}'
+}
+
+# Build process tree (recursive)
+get_descendants() {
+    local pid="$1"
+    local children
+    children=$(get_children "$pid")
+    for child in $children; do
+        echo "$child"
+        get_descendants "$child"
+    done
+}
+
+# Parse selection input (handles: 1,3,5 or 2-5 or 1,3-5,8)
+parse_selection() {
+    local input="$1"
+    local max="$2"
+    
+    # Handle 'all' or 'a'
+    if [[ "$input" =~ ^(a|all)$ ]]; then
+        seq 1 "$max"
+        return
+    fi
+    
+    # Split by comma and process each part
+    echo "$input" | tr ',' '\n' | while read -r part; do
+        part=$(echo "$part" | tr -d ' ')
+        if [[ "$part" =~ ^([0-9]+)-([0-9]+)$ ]]; then
+            # Range: extract start and end using bash-compatible method
+            local start="${BASH_REMATCH[1]}"
+            local end="${BASH_REMATCH[2]}"
+            seq "$start" "$end"
+        elif [[ "$part" =~ ^[0-9]+$ ]]; then
+            # Single number
+            echo "$part"
+        fi
+    done | sort -un | while read -r n; do
+        if (( n >= 1 && n <= max )); then
+            echo "$n"
+        fi
+    done
+}
+
+# Main
+main() {
+    local pattern=""
+    local force=false
+    
+    # Parse arguments
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+            -h|--help)
+                usage
+                exit 0
+                ;;
+            -f|--force)
+                force=true
+                shift
+                ;;
+            -*)
+                print_error "Unknown option: $1"
+                usage
+                exit 1
+                ;;
+            *)
+                if [[ -z "$pattern" ]]; then
+                    pattern="$1"
+                else
+                    print_error "Multiple patterns not supported"
+                    exit 1
+                fi
+                shift
+                ;;
+        esac
+    done
+    
+    if [[ -z "$pattern" ]]; then
+        print_error "No pattern specified"
+        usage
+        exit 1
+    fi
+    
+    # Gather processes into arrays
+    declare -a pids=()
+    declare -a ppids=()
+    declare -a states=()
+    declare -a cmds=()
+    declare -a is_child=()
+    declare -A seen_pids=()
+    
+    # First pass: get direct matches
+    while IFS=' ' read -r pid ppid state cmd; do
+        [[ -z "$pid" ]] && continue
+        pids+=("$pid")
+        ppids+=("$ppid")
+        states+=("$state")
+        cmds+=("$cmd")
+        is_child+=(0)
+        seen_pids[$pid]=1
+    done < <(get_processes "$pattern")
+    
+    # Second pass: find children of matched processes
+    declare -a child_pids=()
+    for pid in "${pids[@]}"; do
+        while read -r cpid; do
+            [[ -z "$cpid" ]] && continue
+            [[ -n "${seen_pids[$cpid]:-}" ]] && continue
+            child_pids+=("$cpid")
+            seen_pids[$cpid]=1
+        done < <(get_descendants "$pid")
+    done
+    
+    # Add children to the list
+    for cpid in "${child_pids[@]}"; do
+        local cinfo
+        cinfo=$(ps -o pid=,ppid=,state=,args= -p "$cpid" 2>/dev/null | head -1)
+        [[ -z "$cinfo" ]] && continue
+        read -r pid ppid state cmd <<< "$cinfo"
+        pids+=("$pid")
+        ppids+=("$ppid")
+        states+=("$state")
+        cmds+=("$cmd")
+        is_child+=(1)
+    done
+    
+    local count=${#pids[@]}
+    
+    if (( count == 0 )); then
+        print_warning "No processes found matching: ${BOLD}$pattern${NC}"
+        exit 0
+    fi
+    
+    # Display header
+    echo ""
+    echo -e "${BOLD}Found $count process(es) matching '${CYAN}$pattern${NC}${BOLD}':${NC}"
+    echo -e "${DIM}─────────────────────────────────────────────────────────────────${NC}"
+    printf "${BOLD}%-4s  %-8s  %-8s  %-6s  %s${NC}\n" "#" "PID" "PPID" "STATE" "COMMAND"
+    echo -e "${DIM}─────────────────────────────────────────────────────────────────${NC}"
+    
+    # Display processes
+    declare -a zombies=()
+    for (( i=0; i<count; i++ )); do
+        local display_num=$((i+1))
+        local pid="${pids[$i]}"
+        local ppid="${ppids[$i]}"
+        local state="${states[$i]}"
+        local cmd="${cmds[$i]}"
+        local child_marker=""
+        local state_color="$NC"
+        
+        # Mark children
+        if (( is_child[$i] )); then
+            child_marker="${DIM}└─${NC} "
+        fi
+        
+        # Color by state
+        case "$state" in
+            Z*)  state_color="$RED"; zombies+=("$pid:$ppid") ;;
+            R*)  state_color="$GREEN" ;;
+            S*|I*)  state_color="$CYAN" ;;
+            D*)  state_color="$YELLOW" ;;
+        esac
+        
+        # Truncate command if too long
+        local max_cmd_len=60
+        if (( ${#cmd} > max_cmd_len )); then
+            cmd="${cmd:0:$max_cmd_len}..."
+        fi
+        
+        printf "%-4s  %-8s  %-8s  ${state_color}%-6s${NC}  %s%s\n" \
+            "[$display_num]" "$pid" "$ppid" "$state" "$child_marker" "$cmd"
+    done
+    
+    echo -e "${DIM}─────────────────────────────────────────────────────────────────${NC}"
+    
+    # Report zombies
+    if (( ${#zombies[@]} > 0 )); then
+        echo ""
+        print_warning "${BOLD}Zombie processes detected (cannot be killed):${NC}"
+        for z in "${zombies[@]}"; do
+            local zpid="${z%%:*}"
+            local zppid="${z##*:}"
+            echo -e "    ${RED}PID $zpid${NC} is zombie, held by parent ${YELLOW}PID $zppid${NC}"
+            echo -e "    ${DIM}To release: kill the parent or wait for it to reap${NC}"
+        done
+    fi
+    
+    # Force mode: kill all immediately
+    if $force; then
+        echo ""
+        print_warning "Force mode: killing all ${count} processes..."
+        local killed=0
+        local failed=0
+        for (( i=0; i<count; i++ )); do
+            local pid="${pids[$i]}"
+            local state="${states[$i]}"
+            if [[ "$state" == Z* ]]; then
+                print_warning "Skipping zombie PID $pid"
+                continue
+            fi
+            if kill -9 "$pid" 2>/dev/null; then
+                ((killed++)) || true
+            else
+                ((failed++)) || true
+            fi
+        done
+        print_success "Killed $killed process(es), $failed failed/skipped"
+        exit 0
+    fi
+    
+    # Interactive selection
+    echo ""
+    echo -e "${BOLD}Enter selection:${NC} ${DIM}(e.g., 1,3,5 | 2-5 | a=all | q=quit)${NC}"
+    echo -n "> "
+    read -r selection
+    
+    # Handle quit
+    if [[ "$selection" =~ ^(q|quit|exit)$ ]] || [[ -z "$selection" ]]; then
+        print_info "Aborted. No processes killed."
+        exit 0
+    fi
+    
+    # Parse and validate selection
+    declare -a to_kill=()
+    while read -r n; do
+        [[ -z "$n" ]] && continue
+        to_kill+=("$n")
+    done < <(parse_selection "$selection" "$count")
+    
+    if (( ${#to_kill[@]} == 0 )); then
+        print_error "Invalid selection: $selection"
+        exit 1
+    fi
+    
+    # Confirm
+    echo ""
+    echo -e "${BOLD}Will kill the following ${#to_kill[@]} process(es):${NC}"
+    for n in "${to_kill[@]}"; do
+        local idx=$((n-1))
+        local cmd_preview="${cmds[$idx]}"
+        if (( ${#cmd_preview} > 50 )); then
+            cmd_preview="${cmd_preview:0:50}..."
+        fi
+        echo -e "  ${YELLOW}PID ${pids[$idx]}${NC}: $cmd_preview"
+    done
+    echo ""
+    echo -n "Proceed? [y/N] "
+    read -r confirm
+    
+    if [[ ! "$confirm" =~ ^[Yy]$ ]]; then
+        print_info "Aborted. No processes killed."
+        exit 0
+    fi
+    
+    # Kill selected processes
+    echo ""
+    local killed=0
+    local failed=0
+    for n in "${to_kill[@]}"; do
+        local idx=$((n-1))
+        local pid="${pids[$idx]}"
+        local state="${states[$idx]}"
+        
+        if [[ "$state" == Z* ]]; then
+            print_warning "Cannot kill zombie PID $pid (skipped)"
+            continue
+        fi
+        
+        if kill -9 "$pid" 2>/dev/null; then
+            print_success "Killed PID $pid"
+            ((killed++)) || true
+        else
+            print_error "Failed to kill PID $pid (may have already exited)"
+            ((failed++)) || true
+        fi
+    done
+    
+    echo ""
+    print_info "Summary: ${GREEN}$killed killed${NC}, ${RED}$failed failed${NC}"
+}
+
+main "$@"
